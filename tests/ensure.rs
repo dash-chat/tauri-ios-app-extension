@@ -13,10 +13,6 @@ const SERVICE: Extension = Extension {
     entitlements: &[Entitlement::Enabled(
         "com.apple.developer.usernotifications.filtering",
     )],
-    app_entitlements: &[Entitlement::Includes(
-        "com.apple.developer.associated-domains",
-        "applinks:example.org",
-    )],
 };
 
 /// One test: `ensure` reads the build environment, which tests share.
@@ -28,17 +24,33 @@ fn adds_the_extension_once() {
     let pbxproj_path = project.join(format!("{APP}.xcodeproj/project.pbxproj"));
     let original = fs::read_to_string(&pbxproj_path).unwrap();
 
+    let app_entitlements_path = project.join(format!("{APP}_iOS/{APP}_iOS.entitlements"));
+    let app_entitlements = fs::read_to_string(&app_entitlements_path).unwrap();
+
     env::set_var("TARGET", "aarch64-apple-darwin");
-    tauri_ios_app_extension::ensure(&SERVICE);
+    assert_eq!(tauri_ios_app_extension::ensure(&SERVICE), None);
     assert_eq!(fs::read_to_string(&pbxproj_path).unwrap(), original);
 
     env::set_var("TARGET", "aarch64-apple-ios");
-    tauri_ios_app_extension::ensure(&SERVICE);
+    let group = "group.org.dashchat.networkwake.example";
+    assert_eq!(
+        tauri_ios_app_extension::ensure(&SERVICE).as_deref(),
+        Some(group)
+    );
     let added = fs::read_to_string(&pbxproj_path).unwrap();
+    let reparsed: plist::Dictionary = plist::from_reader_ascii(added.as_bytes()).unwrap();
+    assert_eq!(
+        reparsed["objects"].as_dictionary().unwrap().len(),
+        plist::from_reader_ascii::<_, plist::Dictionary>(original.as_bytes()).unwrap()["objects"]
+            .as_dictionary()
+            .unwrap()
+            .len()
+            + 15
+    );
     for expected in [
         "productType = \"com.apple.product-type.app-extension\";",
         "NotificationService.appex in Embed Foundation Extensions",
-        "PRODUCT_BUNDLE_IDENTIFIER = \"org.dashchat.networkwake.example.NotificationService\";",
+        "PRODUCT_BUNDLE_IDENTIFIER = org.dashchat.networkwake.example.NotificationService;",
         "\"$(DERIVED_FILE_DIR)/rust/arm64\"",
         "cp \\\"$PROJECT_DIR/Externals/$arch/$CONFIGURATION/libapp.a\\\"",
     ] {
@@ -59,28 +71,16 @@ fn adds_the_extension_once() {
     let stub = fs::read_to_string(extension_dir.join("TestNotificationService.c")).unwrap();
     assert!(stub.contains("extern void test_notification_service(void);"));
 
-    let group = "group.org.dashchat.networkwake.example";
     let extension = entitlements(&extension_dir.join("NotificationService.entitlements"));
     assert_eq!(
         extension.get("com.apple.developer.usernotifications.filtering"),
         Some(&true.into())
     );
+    assert_eq!(strings(&extension, tauri_ios_app_extension::APP_GROUPS), [group]);
     assert_eq!(
-        strings(&extension, "com.apple.security.application-groups"),
-        [group]
+        fs::read_to_string(&app_entitlements_path).unwrap(),
+        app_entitlements
     );
-    let app = entitlements(&project.join(format!("{APP}_iOS/{APP}_iOS.entitlements")));
-    assert_eq!(
-        strings(&app, "com.apple.security.application-groups"),
-        [group]
-    );
-    assert_eq!(
-        strings(&app, "com.apple.developer.associated-domains"),
-        ["applinks:example.org"]
-    );
-    assert!(app
-        .get("com.apple.developer.usernotifications.filtering")
-        .is_none());
 
     tauri_ios_app_extension::ensure(&SERVICE);
     assert_eq!(fs::read_to_string(&pbxproj_path).unwrap(), added);
@@ -122,4 +122,22 @@ fn strings<'a>(entitlements: &'a plist::Dictionary, key: &str) -> Vec<&'a str> {
         .iter()
         .map(|v| v.as_string().unwrap())
         .collect()
+}
+
+#[test]
+fn adds_entitlements_keeping_the_rest() {
+    let mut entitlements = plist::Dictionary::new();
+    entitlements.insert("aps-environment".into(), "development".into());
+    for _ in 0..2 {
+        tauri_ios_app_extension::add_entitlement(
+            &mut entitlements,
+            Entitlement::Includes(tauri_ios_app_extension::APP_GROUPS, "group.a"),
+        )
+        .unwrap();
+    }
+    tauri_ios_app_extension::add_entitlement(&mut entitlements, Entitlement::Enabled("b"))
+        .unwrap();
+    assert_eq!(strings(&entitlements, tauri_ios_app_extension::APP_GROUPS), ["group.a"]);
+    assert_eq!(entitlements.get("b"), Some(&true.into()));
+    assert_eq!(entitlements.len(), 3);
 }

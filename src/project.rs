@@ -5,12 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use plist::{Dictionary, Value};
+
 use crate::{
     files,
-    pbxproj::{
-        append_to_list, field, group_named, insert_object, list, object, object_id, objects,
-        setting_values,
-    },
+    pbxproj::{append_to_list, insert_object, object_id, quote, value},
     Extension,
 };
 
@@ -20,90 +19,141 @@ pub(crate) fn pbxproj_path(project_dir: &Path, app_name: &str) -> PathBuf {
         .join("project.pbxproj")
 }
 
-pub(crate) fn ensure(project_dir: &Path, app_name: &str, ext: &Extension) -> Result<(), String> {
+/// Adds the extension unless the project has one of its kind, and returns the
+/// app's bundle id.
+pub(crate) fn ensure(
+    project_dir: &Path,
+    app_name: &str,
+    ext: &Extension,
+) -> Result<String, String> {
     let pbxproj_path = pbxproj_path(project_dir, app_name);
-    let pbxproj = fs::read_to_string(&pbxproj_path).map_err(|e| e.to_string())?;
-    if has_extension(&pbxproj, project_dir, ext) {
-        return files::sync_versions(project_dir, app_name, ext);
+    let text = fs::read_to_string(&pbxproj_path).map_err(|e| e.to_string())?;
+    let project = Project::parse(&text)?;
+    let app = AppTarget::find(&project).ok_or("no application target in project.pbxproj")?;
+    if !has_extension(&project, project_dir, ext) {
+        files::write_extension_files(project_dir, &app.bundle_id, ext)?;
+        fs::write(&pbxproj_path, add_target(text, &project, &app, ext))
+            .map_err(|e| e.to_string())?;
+        println!(
+            "cargo:warning=Added the {} extension to {}; it is built from the next build",
+            ext.target,
+            pbxproj_path.display()
+        );
+    }
+    files::sync_versions(project_dir, app_name, ext)?;
+    Ok(app.bundle_id)
+}
+
+/// project.pbxproj as read by `plist`, which cannot write it back in its own
+/// format: changes are made to the text.
+struct Project {
+    objects: Dictionary,
+    root: String,
+}
+
+impl Project {
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut root: Dictionary =
+            plist::from_reader_ascii(text.as_bytes()).map_err(|e| e.to_string())?;
+        let root_object = string(&root, "rootObject")
+            .ok_or("no rootObject in project.pbxproj")?
+            .to_string();
+        let objects = root
+            .remove("objects")
+            .and_then(Value::into_dictionary)
+            .ok_or("no objects in project.pbxproj")?;
+        Ok(Self {
+            objects,
+            root: root_object,
+        })
     }
 
-    let app = AppTarget::find(&pbxproj).ok_or("no application target in project.pbxproj")?;
-    files::write_extension_files(project_dir, app_name, &app, ext)?;
-    let pbxproj = add_target(pbxproj, &app, ext);
-    fs::write(&pbxproj_path, pbxproj).map_err(|e| e.to_string())?;
-    files::sync_versions(project_dir, app_name, ext)?;
-    println!(
-        "cargo:warning=Added the {} extension to {}; it is built from the next build",
-        ext.target,
-        pbxproj_path.display()
-    );
-    Ok(())
+    fn object(&self, id: &str) -> Option<&Dictionary> {
+        self.objects.get(id)?.as_dictionary()
+    }
+
+    fn of_isa<'a>(&'a self, isa: &'a str) -> impl Iterator<Item = (&'a String, &'a Dictionary)> {
+        self.objects.iter().filter_map(move |(id, object)| {
+            let object = object.as_dictionary()?;
+            (string(object, "isa") == Some(isa)).then_some((id, object))
+        })
+    }
+
+    fn build_settings<'a>(&'a self, target: &Dictionary) -> Vec<&'a Dictionary> {
+        let Some(list) = string(target, "buildConfigurationList").and_then(|id| self.object(id))
+        else {
+            return vec![];
+        };
+        strings(list, "buildConfigurations")
+            .filter_map(|id| self.object(id)?.get("buildSettings")?.as_dictionary())
+            .collect()
+    }
+}
+
+fn string<'a>(object: &'a Dictionary, key: &str) -> Option<&'a str> {
+    object.get(key)?.as_string()
+}
+
+fn strings<'a>(object: &'a Dictionary, key: &str) -> impl Iterator<Item = &'a str> {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_string)
 }
 
 /// Whether some target already is such an extension, ours or one the app
 /// wrote itself.
-fn has_extension(pbxproj: &str, project_dir: &Path, ext: &Extension) -> bool {
-    setting_values(pbxproj, "INFOPLIST_FILE").any(|info_plist| {
-        fs::read_to_string(project_dir.join(info_plist.trim_matches('"')))
-            .is_ok_and(|plist| plist.contains(ext.extension_point))
-    })
+fn has_extension(project: &Project, project_dir: &Path, ext: &Extension) -> bool {
+    project
+        .of_isa("XCBuildConfiguration")
+        .filter_map(|(_, config)| string(config.get("buildSettings")?.as_dictionary()?, "INFOPLIST_FILE"))
+        .any(|info_plist| {
+            fs::read_to_string(project_dir.join(info_plist))
+                .is_ok_and(|plist| plist.contains(ext.extension_point))
+        })
 }
 
-pub(crate) struct AppTarget {
+struct AppTarget {
     id: String,
     bundle_id: String,
     team: Option<String>,
     deployment_target: Option<String>,
     /// libapp.a is only built for the app's architectures.
-    arch_settings: String,
+    arch_settings: Vec<(String, Value)>,
     rust_build_script: Option<String>,
     /// What libapp.a needs from the system, which the app links it with.
     system_libraries: Vec<String>,
 }
 
 impl AppTarget {
-    fn find(pbxproj: &str) -> Option<Self> {
-        let (id, block) = objects(pbxproj, "PBXNativeTarget")
-            .find(|(_, block)| block.contains("\"com.apple.product-type.application\""))?;
-        let config_list = field(block, "buildConfigurationList")?;
-        let configs = list(object(pbxproj, &config_list)?, "buildConfigurations");
-        let settings = |key| {
-            configs
-                .iter()
-                .find_map(|config| object(pbxproj, config).and_then(|c| field(c, key)))
-        };
-        let rust_build_script = list(block, "buildPhases").into_iter().find_map(|phase| {
-            let phase = object(pbxproj, &phase)?;
-            phase
-                .contains("tauri ios xcode-script")
-                .then(|| field(phase, "shellScript"))?
-        });
-        let arch_settings = configs
-            .first()
-            .and_then(|config| object(pbxproj, config))
-            .map(arch_settings)
-            .unwrap_or_default();
+    fn find(project: &Project) -> Option<Self> {
+        let (id, target) = project.of_isa("PBXNativeTarget").find(|(_, target)| {
+            string(target, "productType") == Some("com.apple.product-type.application")
+        })?;
+        let configs = project.build_settings(target);
+        let setting = |key| configs.iter().find_map(|settings| string(settings, key));
+        let rust_build_script = strings(target, "buildPhases")
+            .filter_map(|phase| string(project.object(phase)?, "shellScript"))
+            .find(|script| script.contains("tauri ios xcode-script"));
         Some(Self {
-            id,
-            arch_settings,
-            bundle_id: settings("PRODUCT_BUNDLE_IDENTIFIER")?,
-            team: settings("DEVELOPMENT_TEAM"),
-            deployment_target: settings("IPHONEOS_DEPLOYMENT_TARGET"),
-            rust_build_script,
-            system_libraries: settings("OTHER_LDFLAGS")
-                .map(|flags| system_libraries(&flags))
+            id: id.clone(),
+            bundle_id: setting("PRODUCT_BUNDLE_IDENTIFIER")?.to_string(),
+            team: setting("DEVELOPMENT_TEAM").map(str::to_string),
+            deployment_target: setting("IPHONEOS_DEPLOYMENT_TARGET").map(str::to_string),
+            arch_settings: configs.first().map(|c| arch_settings(c)).unwrap_or_default(),
+            rust_build_script: rust_build_script.map(str::to_string),
+            system_libraries: configs
+                .iter()
+                .find_map(|settings| settings.get("OTHER_LDFLAGS"))
+                .map(system_libraries)
                 .unwrap_or_default(),
         })
     }
 }
 
-impl AppTarget {
-    pub(crate) fn bundle_id(&self) -> &str {
-        self.bundle_id.trim_matches('"')
-    }
-}
-
-fn add_target(mut pbxproj: String, app: &AppTarget, ext: &Extension) -> String {
+fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Extension) -> String {
     let name = ext.target;
     let stub_file = format!("{}.c", ext.principal_class);
     let id = |part: &str| object_id(&app.bundle_id, &format!("{name}-{part}"));
@@ -120,7 +170,7 @@ fn add_target(mut pbxproj: String, app: &AppTarget, ext: &Extension) -> String {
         id("sources-phase"),
         id("frameworks-phase"),
     );
-    let root_object = field(&pbxproj, "rootObject").unwrap_or_default();
+    let root_object = &project.root;
 
     let configs: Vec<(String, &str)> = ["debug", "release"]
         .into_iter()
@@ -216,7 +266,7 @@ fn add_target(mut pbxproj: String, app: &AppTarget, ext: &Extension) -> String {
             "PBXShellScriptBuildPhase",
             &format!(
                 "\t\t{rust_phase} /* Build Rust Code */ = {{\n\t\t\tisa = PBXShellScriptBuildPhase;\n\t\t\talwaysOutOfDate = 1;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t);\n\t\t\tinputPaths = (\n\t\t\t);\n\t\t\tname = \"Build Rust Code\";\n\t\t\toutputPaths = (\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t\tshellPath = /bin/sh;\n\t\t\tshellScript = {};\n\t\t}};\n",
-              with_library_copy(script)
+                with_library_copy(script)
             ),
         );
         phases = format!("\t\t\t\t{rust_phase} /* Build Rust Code */,\n{phases}");
@@ -243,22 +293,25 @@ fn add_target(mut pbxproj: String, app: &AppTarget, ext: &Extension) -> String {
     );
     append_to_list(
         &mut pbxproj,
-        &root_object,
+        root_object,
         "targets",
         &format!("{target} /* {name} */"),
     );
-    if let Some(products) = group_named(&pbxproj, "Products") {
+    if let Some((products, _)) = project
+        .of_isa("PBXGroup")
+        .find(|(_, group)| string(group, "name") == Some("Products"))
+    {
         append_to_list(
             &mut pbxproj,
-            &products,
+            products,
             "children",
             &format!("{product} /* {name}.appex */"),
         );
     }
-    if let Some(main_group) = object(&pbxproj, &root_object).and_then(|p| field(p, "mainGroup")) {
+    if let Some(main_group) = project.object(root_object).and_then(|p| string(p, "mainGroup")) {
         append_to_list(
             &mut pbxproj,
-            &main_group,
+            main_group,
             "children",
             &format!("{group} /* {name} */"),
         );
@@ -268,7 +321,7 @@ fn add_target(mut pbxproj: String, app: &AppTarget, ext: &Extension) -> String {
 
 fn build_settings(app: &AppTarget, ext: &Extension) -> String {
     let name = ext.target;
-    let bundle_id = format!("{}.{name}", app.bundle_id.trim_matches('"'));
+    let bundle_id = format!("{}.{name}", app.bundle_id);
     let mut settings = vec![
         ("APPLICATION_EXTENSION_API_ONLY", "YES".to_string()),
         ("CODE_SIGN_ENTITLEMENTS", format!("{name}/{name}.entitlements")),
@@ -284,33 +337,36 @@ fn build_settings(app: &AppTarget, ext: &Extension) -> String {
         // Not libapp.a's path: Xcode would then make this target depend on the
         // app's Rust build phase, while the app depends on this target.
         ("OTHER_LDFLAGS", other_ldflags(app)),
-        ("PRODUCT_BUNDLE_IDENTIFIER", format!("\"{bundle_id}\"")),
+        ("PRODUCT_BUNDLE_IDENTIFIER", quote(&bundle_id)),
         ("PRODUCT_NAME", "\"$(TARGET_NAME)\"".to_string()),
         ("SDKROOT", "iphoneos".to_string()),
         ("SKIP_INSTALL", "YES".to_string()),
         ("TARGETED_DEVICE_FAMILY", "\"1,2\"".to_string()),
     ];
     if let Some(team) = &app.team {
-        settings.push(("DEVELOPMENT_TEAM", team.clone()));
+        settings.push(("DEVELOPMENT_TEAM", quote(team)));
     }
     if let Some(target) = &app.deployment_target {
-        settings.push(("IPHONEOS_DEPLOYMENT_TARGET", target.clone()));
+        settings.push(("IPHONEOS_DEPLOYMENT_TARGET", quote(target)));
     }
-    let settings: String = settings
+    let arch_settings = app
+        .arch_settings
+        .iter()
+        .map(|(key, setting)| (quote(key), value(setting)));
+    settings
         .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .chain(arch_settings)
         .map(|(key, value)| format!("\t\t\t\t{key} = {value};\n"))
-        .collect();
-    settings + &app.arch_settings
+        .collect()
 }
 
 /// The app's Rust build script, followed by copying the libapp.a it built to
 /// where the extension links it from.
 fn with_library_copy(script: &str) -> String {
-    let copy = "for arch in $ARCHS; do mkdir -p \\\"$DERIVED_FILE_DIR/rust/$arch\\\" && cp \\\"$PROJECT_DIR/Externals/$arch/$CONFIGURATION/libapp.a\\\" \\\"$DERIVED_FILE_DIR/rust/$arch/\\\"; done\\n";
-    match script.strip_suffix('"') {
-        Some(quoted) => format!("{quoted}\\n{copy}\""),
-        None => format!("\"{script}\\n{copy}\""),
-    }
+    let copy = "for arch in $ARCHS; do mkdir -p \"$DERIVED_FILE_DIR/rust/$arch\" && cp \"$PROJECT_DIR/Externals/$arch/$CONFIGURATION/libapp.a\" \"$DERIVED_FILE_DIR/rust/$arch/\"; done\n";
+    let separator = if script.ends_with('\n') { "" } else { "\n" };
+    quote(&format!("{script}{separator}{copy}"))
 }
 
 fn other_ldflags(app: &AppTarget) -> String {
@@ -323,11 +379,12 @@ fn other_ldflags(app: &AppTarget) -> String {
 }
 
 /// The `-l` and `-framework` flags among an `OTHER_LDFLAGS` value.
-fn system_libraries(flags: &str) -> Vec<String> {
-    let mut tokens = flags
-        .split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')')
-        .map(|token| token.trim_matches(['"', '\\']))
-        .filter(|token| !token.is_empty());
+fn system_libraries(flags: &Value) -> Vec<String> {
+    let mut tokens: Box<dyn Iterator<Item = &str>> = match flags {
+        Value::Array(flags) => Box::new(flags.iter().filter_map(Value::as_string)),
+        Value::String(flags) => Box::new(flags.split_whitespace()),
+        _ => Box::new(std::iter::empty()),
+    };
     let mut libraries = vec![];
     while let Some(token) = tokens.next() {
         if token.starts_with("-l") {
@@ -348,46 +405,42 @@ fn library_search_paths(arch: &str) -> String {
 }
 
 /// The `ARCHS`, `VALID_ARCHS` and `EXCLUDED_ARCHS` settings of a build
-/// configuration, verbatim.
-fn arch_settings(config: &str) -> String {
-    let mut settings = String::new();
-    let mut lines = config.lines();
-    while let Some(line) = lines.next() {
-        let key = line.trim_start().trim_start_matches('"');
-        if !["ARCHS", "VALID_ARCHS", "EXCLUDED_ARCHS"]
-            .iter()
-            .any(|arch_key| {
-                key.starts_with(&format!("{arch_key} ")) || key.starts_with(&format!("{arch_key}["))
-            })
-        {
-            continue;
-        }
-        settings.push_str(line);
-        settings.push('\n');
-        if line.trim_end().ends_with('(') {
-            for line in lines.by_ref() {
-                settings.push_str(line);
-                settings.push('\n');
-                if line.trim() == ");" {
-                    break;
-                }
-            }
-        }
-    }
+/// configuration, conditional ones included.
+fn arch_settings(settings: &Dictionary) -> Vec<(String, Value)> {
     settings
+        .iter()
+        .filter(|(key, _)| {
+            let base = key.split('[').next().unwrap_or(key);
+            ["ARCHS", "VALID_ARCHS", "EXCLUDED_ARCHS"].contains(&base)
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use plist::Value;
+
     use super::system_libraries;
 
     #[test]
     fn keeps_only_system_libraries() {
-        let flags = "(\n\t\t\t\t\t\"$(inherited)\",\n\t\t\t\t\t\"-force_load\",\n\t\t\t\t\t\"\\\"$(DERIVED_FILE_DIR)/firebase-categories/libfb-categories.a\\\"\",\n\t\t\t\t\t\"-lresolv\",\n\t\t\t\t\t\"-framework\",\n\t\t\t\t\t\"Intents\",\n\t\t\t\t)";
+        let flags = Value::Array(
+            [
+                "$(inherited)",
+                "-force_load",
+                "\"$(DERIVED_FILE_DIR)/firebase-categories/libfb-categories.a\"",
+                "-lresolv",
+                "-framework",
+                "Intents",
+            ]
+            .map(Value::from)
+            .to_vec(),
+        );
         assert_eq!(
-            system_libraries(flags),
+            system_libraries(&flags),
             ["-lresolv", "-framework", "Intents"]
         );
-        assert_eq!(system_libraries("\"-lc++ -lz\""), ["-lc++", "-lz"]);
+        assert_eq!(system_libraries(&"-lc++ -lz".into()), ["-lc++", "-lz"]);
     }
 }

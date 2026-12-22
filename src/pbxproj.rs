@@ -1,6 +1,9 @@
-//! Reading and editing project.pbxproj as text.
+//! Editing project.pbxproj as text: inserting objects and list entries, in
+//! the format Xcode writes.
 
 use std::hash::{Hash, Hasher};
+
+use plist::Value;
 
 /// Stable across builds, so a target added twice would collide rather than
 /// duplicate.
@@ -38,6 +41,7 @@ pub(crate) fn insert_object(pbxproj: &mut String, isa: &str, object: &str) {
     }
 }
 
+/// Adds `entry` to the end of the list `key` of the object `object_id`.
 pub(crate) fn append_to_list(pbxproj: &mut String, object_id: &str, key: &str, entry: &str) {
     let Some(start) = object_start(pbxproj, object_id) else {
         return;
@@ -50,79 +54,44 @@ pub(crate) fn append_to_list(pbxproj: &mut String, object_id: &str, key: &str, e
     pbxproj.insert_str(line_start, &format!("\t\t\t\t{entry},\n"));
 }
 
-pub(crate) fn objects<'a>(pbxproj: &'a str, isa: &str) -> impl Iterator<Item = (String, &'a str)> {
-    let section = pbxproj
-        .split_once(&format!("/* Begin {isa} section */"))
-        .and_then(|(_, rest)| rest.split_once(&format!("/* End {isa} section */")))
-        .map_or("", |(section, _)| section);
-    section.split("\n\t\t};").filter_map(|block| {
-        let block = block.trim_start_matches(['\n', '\t']);
-        let id = block.split_whitespace().next()?.to_string();
-        Some((id, block))
-    })
-}
-
-pub(crate) fn object_start(pbxproj: &str, id: &str) -> Option<usize> {
+fn object_start(pbxproj: &str, id: &str) -> Option<usize> {
     pbxproj.find(&format!("\n\t\t{id} ")).map(|at| at + 1)
 }
 
-pub(crate) fn object<'a>(pbxproj: &'a str, id: &str) -> Option<&'a str> {
-    let start = object_start(pbxproj, id)?;
-    let end = pbxproj[start..].find("\n\t\t};")? + start;
-    Some(&pbxproj[start..end])
-}
-
-pub(crate) fn group_named(pbxproj: &str, name: &str) -> Option<String> {
-    objects(pbxproj, "PBXGroup")
-        .find(|(_, block)| block.contains(&format!("\tname = {name};")))
-        .map(|(id, _)| id)
-}
-
-pub(crate) fn field(block: &str, key: &str) -> Option<String> {
-    setting_values(block, key).next().map(str::to_string)
-}
-
-pub(crate) fn setting_values<'a>(
-    block: &'a str,
-    key: &'a str,
-) -> impl Iterator<Item = &'a str> + 'a {
-    let pattern = format!("\t{key} = ");
-    let starts: Vec<usize> = block
-        .match_indices(&pattern)
-        .map(|(at, _)| at + pattern.len())
-        .collect();
-    starts.into_iter().filter_map(move |at| {
-        let value = &block[at..];
-        let end = if value.starts_with('"') {
-            closing_quote(value)? + 1
-        } else {
-            value.find(';')?
-        };
-        Some(value[..end].split(" /*").next().unwrap_or("").trim())
-    })
-}
-
-/// The index of the quote closing the string `value` starts with.
-pub(crate) fn closing_quote(value: &str) -> Option<usize> {
-    let mut escaped = false;
-    for (at, c) in value.char_indices().skip(1) {
+/// `string` as Xcode writes it: bare when it can be, quoted otherwise.
+pub(crate) fn quote(string: &str) -> String {
+    if !string.is_empty()
+        && string
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_$./".contains(c))
+    {
+        return string.to_string();
+    }
+    let mut quoted = String::from('"');
+    for c in string.chars() {
         match c {
-            '\\' if !escaped => escaped = true,
-            '"' if !escaped => return Some(at),
-            _ => escaped = false,
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            c => quoted.push(c),
         }
     }
-    None
+    quoted.push('"');
+    quoted
 }
 
-pub(crate) fn list(block: &str, key: &str) -> Vec<String> {
-    let Some(start) = block.find(&format!("\t{key} = (")) else {
-        return vec![];
-    };
-    let rest = &block[start..];
-    let rest = &rest[rest.find('(').unwrap() + 1..rest.find(");").unwrap_or(rest.len())];
-    rest.split(',')
-        .filter_map(|entry| entry.split_whitespace().next())
-        .map(str::to_string)
-        .collect()
+/// A build setting's value as Xcode writes it.
+pub(crate) fn value(value: &Value) -> String {
+    match value {
+        Value::Array(values) => {
+            let values: String = values
+                .iter()
+                .filter_map(Value::as_string)
+                .map(|value| format!("\t\t\t\t\t{},\n", quote(value)))
+                .collect();
+            format!("(\n{values}\t\t\t\t)")
+        }
+        value => quote(value.as_string().unwrap_or_default()),
+    }
 }

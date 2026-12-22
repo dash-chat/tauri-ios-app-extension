@@ -1,15 +1,12 @@
-//! The extension's own files, and the app's that it changes.
+//! The extension's own files.
 
 use std::{fs, path::Path};
 
-use crate::{project::AppTarget, Entitlement, Extension};
-
-const APP_GROUPS_KEY: &str = "com.apple.security.application-groups";
+use crate::{Entitlement, Extension, APP_GROUPS};
 
 pub(crate) fn write_extension_files(
     project_dir: &Path,
-    app_name: &str,
-    app: &AppTarget,
+    app_bundle_id: &str,
     ext: &Extension,
 ) -> Result<(), String> {
     let dir = project_dir.join(ext.target);
@@ -38,26 +35,12 @@ pub(crate) fn write_extension_files(
             fs::write(&path, contents).map_err(|e| e.to_string())?;
         }
     }
-    let app_group = format!("group.{}", app.bundle_id());
-    add_entitlements(
-        &dir.join(format!("{target}.entitlements")),
-        &with_app_group(ext.entitlements, ext.app_group.then_some(&app_group)),
-    )?;
-    add_entitlements(
-        &project_dir
-            .join(format!("{app_name}_iOS"))
-            .join(format!("{app_name}_iOS.entitlements")),
-        &with_app_group(ext.app_entitlements, ext.app_group.then_some(&app_group)),
-    )
-}
-
-fn with_app_group<'a>(
-    entitlements: &[Entitlement<'a>],
-    app_group: Option<&'a str>,
-) -> Vec<Entitlement<'a>> {
-    let mut entitlements = entitlements.to_vec();
-    entitlements.extend(app_group.map(|group| Entitlement::Includes(APP_GROUPS_KEY, group)));
-    entitlements
+    let app_group = crate::app_group(app_bundle_id);
+    let mut entitlements = ext.entitlements.to_vec();
+    if ext.app_group {
+        entitlements.push(Entitlement::Includes(APP_GROUPS, &app_group));
+    }
+    add_entitlements(&dir.join(format!("{target}.entitlements")), &entitlements)
 }
 
 /// Adds the entitlements to the file's, keeping the rest.
@@ -68,24 +51,35 @@ fn add_entitlements(path: &Path, entitlements: &[Entitlement]) -> Result<(), Str
         .as_dictionary_mut()
         .ok_or_else(|| format!("{} is not a dictionary", path.display()))?;
     for entitlement in entitlements {
-        match *entitlement {
-            Entitlement::Enabled(key) => {
-                dict.insert(key.to_string(), true.into());
+        add_entitlement(dict, *entitlement)?;
+    }
+    fs::write(path, to_xml(&file)?).map_err(|e| e.to_string())
+}
+
+pub(crate) fn add_entitlement(
+    entitlements: &mut plist::Dictionary,
+    entitlement: Entitlement,
+) -> Result<(), String> {
+    match entitlement {
+        Entitlement::Enabled(key) => {
+            entitlements.insert(key.to_string(), true.into());
+        }
+        Entitlement::Includes(key, value) => {
+            if !entitlements.contains_key(key) {
+                entitlements.insert(key.to_string(), plist::Value::Array(vec![]));
             }
-            Entitlement::Includes(key, value) => {
-                if !dict.contains_key(key) {
-                    dict.insert(key.to_string(), plist::Value::Array(vec![]));
-                }
-                let Some(values) = dict.get_mut(key).and_then(plist::Value::as_array_mut) else {
-                    return Err(format!("{key} in {} is not an array", path.display()));
-                };
-                if !values.iter().any(|v| v.as_string() == Some(value)) {
-                    values.push(value.to_string().into());
-                }
+            let Some(values) = entitlements
+                .get_mut(key)
+                .and_then(plist::Value::as_array_mut)
+            else {
+                return Err(format!("{key} is not an array"));
+            };
+            if !values.iter().any(|v| v.as_string() == Some(value)) {
+                values.push(value.to_string().into());
             }
         }
     }
-    fs::write(path, to_xml(&file)?).map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// iOS refuses an extension whose versions differ from its app's, and Tauri

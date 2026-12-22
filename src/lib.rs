@@ -4,7 +4,8 @@
 //!
 //! The plugin's build script calls [`ensure`], which adds an app-extension
 //! target to the app's Xcode project unless the app already has an extension
-//! of that kind. The target builds the app's Rust code like the app does and
+//! of that kind. What the app itself needs for the extension, the plugin adds
+//! with `tauri_plugin::mobile::update_entitlements`. The target builds the app's Rust code like the app does and
 //! links the same `libapp.a`, which holds the plugin's Swift package; its only
 //! source is a C stub that keeps the extension's principal class from being
 //! stripped. The build script runs while xcodebuild already builds the app, so
@@ -33,13 +34,12 @@ pub struct Extension<'a> {
     /// A `@_cdecl` function the plugin exports next to the principal class.
     /// The target references it, so the linker keeps the class.
     pub link_symbol: &'a str,
-    /// Puts the app and the extension in the App Group
-    /// `group.<app bundle id>`, so they can share files and settings.
+    /// Puts the extension in the App Group `group.<app bundle id>`, which
+    /// [`ensure`] returns for the plugin to put the app in too, so they can
+    /// share files and settings.
     pub app_group: bool,
     /// The extension's entitlements, besides the App Group.
     pub entitlements: &'a [Entitlement<'a>],
-    /// What the app needs for the extension, besides the App Group.
-    pub app_entitlements: &'a [Entitlement<'a>],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,27 +52,48 @@ pub enum Entitlement<'a> {
 
 /// From a plugin's build script: adds `extension` to the app being built for
 /// iOS, if it has no extension of that point, and keeps the versions in its
-/// Info.plist in step with the app's, which iOS requires. Does nothing for
-/// other targets; problems are build warnings, never errors.
-pub fn ensure(extension: &Extension) {
+/// Info.plist in step with the app's, which iOS requires. Returns the App
+/// Group, when the extension is in one. Does nothing for other targets;
+/// problems are build warnings, never errors.
+pub fn ensure(extension: &Extension) -> Option<String> {
     if !env::var("TARGET").is_ok_and(|target| target.contains("apple-ios")) {
-        return;
+        return None;
     }
     let (Some(project_dir), Ok(app_name)) = (
         env::var_os("TAURI_IOS_PROJECT_PATH"),
         env::var("TAURI_IOS_APP_NAME"),
     ) else {
-        return;
+        return None;
     };
     let project_dir = Path::new(&project_dir);
     println!(
         "cargo:rerun-if-changed={}",
         project::pbxproj_path(project_dir, &app_name).display()
     );
-    if let Err(err) = project::ensure(project_dir, &app_name, extension) {
-        println!(
-            "cargo:warning=Could not add the {} extension: {err}",
-            extension.target
-        );
+    match project::ensure(project_dir, &app_name, extension) {
+        Ok(bundle_id) => extension.app_group.then(|| app_group(&bundle_id)),
+        Err(err) => {
+            println!(
+                "cargo:warning=Could not add the {} extension: {err}",
+                extension.target
+            );
+            None
+        }
     }
+}
+
+/// Adds `entitlement` to `entitlements`, keeping the rest: for what the app
+/// needs, from `tauri_plugin::mobile::update_entitlements`.
+pub fn add_entitlement(
+    entitlements: &mut plist::Dictionary,
+    entitlement: Entitlement,
+) -> Result<(), String> {
+    files::add_entitlement(entitlements, entitlement)
+}
+
+/// The key of the App Groups entitlement.
+pub const APP_GROUPS: &str = "com.apple.security.application-groups";
+
+fn app_group(bundle_id: &str) -> String {
+    format!("group.{bundle_id}")
 }
