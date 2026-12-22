@@ -1,7 +1,7 @@
 //! The Xcode project: finding the app's target and adding the extension's.
 
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -34,14 +34,26 @@ pub(crate) fn ensure(
         files::write_extension_files(project_dir, &app.bundle_id, ext)?;
         fs::write(&pbxproj_path, add_target(text, &project, &app, ext))
             .map_err(|e| e.to_string())?;
-        println!(
-            "cargo:warning=Added the {} extension to {}; it is built from the next build",
-            ext.target,
-            pbxproj_path.display()
-        );
+        println!("{}", added_instruction(ext.target, env::var("ACTION").ok()));
     }
     files::sync_versions(project_dir, app_name, ext)?;
     Ok(app.bundle_id)
+}
+
+/// What to tell Cargo once the target is added. The xcodebuild running now has
+/// already read the project, and leaves the extension out. Tauri runs another
+/// after a build, which picks it up, but none after an archive (Xcode's
+/// `ACTION` is then `install`): that one is what ships.
+fn added_instruction(target: &str, action: Option<String>) -> String {
+    if action.as_deref() == Some("install") {
+        format!(
+            "cargo::error=Added the {target} extension to the Xcode project, too late for this archive to include it: run the build again"
+        )
+    } else {
+        format!(
+            "cargo:warning=Added the {target} extension to the Xcode project. When building from Xcode, build again to include it"
+        )
+    }
 }
 
 /// project.pbxproj as read by `plist`, which cannot write it back in its own
@@ -108,7 +120,12 @@ fn strings<'a>(object: &'a Dictionary, key: &str) -> impl Iterator<Item = &'a st
 fn has_extension(project: &Project, project_dir: &Path, ext: &Extension) -> bool {
     project
         .of_isa("XCBuildConfiguration")
-        .filter_map(|(_, config)| string(config.get("buildSettings")?.as_dictionary()?, "INFOPLIST_FILE"))
+        .filter_map(|(_, config)| {
+            string(
+                config.get("buildSettings")?.as_dictionary()?,
+                "INFOPLIST_FILE",
+            )
+        })
         .any(|info_plist| {
             fs::read_to_string(project_dir.join(info_plist))
                 .is_ok_and(|plist| plist.contains(ext.extension_point))
@@ -142,7 +159,10 @@ impl AppTarget {
             bundle_id: setting("PRODUCT_BUNDLE_IDENTIFIER")?.to_string(),
             team: setting("DEVELOPMENT_TEAM").map(str::to_string),
             deployment_target: setting("IPHONEOS_DEPLOYMENT_TARGET").map(str::to_string),
-            arch_settings: configs.first().map(|c| arch_settings(c)).unwrap_or_default(),
+            arch_settings: configs
+                .first()
+                .map(|c| arch_settings(c))
+                .unwrap_or_default(),
             rust_build_script: rust_build_script.map(str::to_string),
             system_libraries: configs
                 .iter()
@@ -155,7 +175,6 @@ impl AppTarget {
 
 fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Extension) -> String {
     let name = ext.target;
-    let stub_file = format!("{}.c", ext.principal_class);
     let id = |part: &str| object_id(&app.bundle_id, &format!("{name}-{part}"));
     let (target, product, embed_file, embed_phase) = (
         id("target"),
@@ -164,7 +183,6 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
         id("embed-phase"),
     );
     let (proxy, dependency, config_list) = (id("proxy"), id("dependency"), id("config-list"));
-    let (group, stub, stub_build) = (id("group"), id("stub"), id("stub-build"));
     let (rust_phase, sources_phase, frameworks_phase) = (
         id("rust-phase"),
         id("sources-phase"),
@@ -201,28 +219,21 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
         &mut pbxproj,
         "PBXFileReference",
         &format!(
-            "\t\t{product} /* {name}.appex */ = {{isa = PBXFileReference; explicitFileType = \"wrapper.app-extension\"; includeInIndex = 0; path = {name}.appex; sourceTree = BUILT_PRODUCTS_DIR; }};\n\t\t{stub} /* {stub_file} */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = {stub_file}; sourceTree = \"<group>\"; }};\n"
+            "\t\t{product} /* {name}.appex */ = {{isa = PBXFileReference; explicitFileType = \"wrapper.app-extension\"; includeInIndex = 0; path = {name}.appex; sourceTree = BUILT_PRODUCTS_DIR; }};\n"
         ),
     );
     insert_object(
         &mut pbxproj,
         "PBXBuildFile",
         &format!(
-            "\t\t{embed_file} /* {name}.appex in Embed Foundation Extensions */ = {{isa = PBXBuildFile; fileRef = {product} /* {name}.appex */; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};\n\t\t{stub_build} /* {stub_file} in Sources */ = {{isa = PBXBuildFile; fileRef = {stub} /* {stub_file} */; }};\n"
-        ),
-    );
-    insert_object(
-        &mut pbxproj,
-        "PBXGroup",
-        &format!(
-            "\t\t{group} /* {name} */ = {{\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n\t\t\t\t{stub} /* {stub_file} */,\n\t\t\t);\n\t\t\tpath = {name};\n\t\t\tsourceTree = \"<group>\";\n\t\t}};\n"
+            "\t\t{embed_file} /* {name}.appex in Embed Foundation Extensions */ = {{isa = PBXBuildFile; fileRef = {product} /* {name}.appex */; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};\n"
         ),
     );
     insert_object(
         &mut pbxproj,
         "PBXSourcesBuildPhase",
         &format!(
-            "\t\t{sources_phase} /* Sources */ = {{\n\t\t\tisa = PBXSourcesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t\t{stub_build} /* {stub_file} in Sources */,\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};\n"
+            "\t\t{sources_phase} /* Sources */ = {{\n\t\t\tisa = PBXSourcesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};\n"
         ),
     );
     insert_object(
@@ -308,14 +319,6 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
             &format!("{product} /* {name}.appex */"),
         );
     }
-    if let Some(main_group) = project.object(root_object).and_then(|p| string(p, "mainGroup")) {
-        append_to_list(
-            &mut pbxproj,
-            main_group,
-            "children",
-            &format!("{group} /* {name} */"),
-        );
-    }
     pbxproj
 }
 
@@ -336,12 +339,15 @@ fn build_settings(app: &AppTarget, ext: &Extension) -> String {
         ("\"LIBRARY_SEARCH_PATHS[arch=x86_64]\"", library_search_paths("x86_64")),
         // Not libapp.a's path: Xcode would then make this target depend on the
         // app's Rust build phase, while the app depends on this target.
-        ("OTHER_LDFLAGS", other_ldflags(app)),
+        ("OTHER_LDFLAGS", other_ldflags(app, ext)),
         ("PRODUCT_BUNDLE_IDENTIFIER", quote(&bundle_id)),
         ("PRODUCT_NAME", "\"$(TARGET_NAME)\"".to_string()),
         ("SDKROOT", "iphoneos".to_string()),
         ("SKIP_INSTALL", "YES".to_string()),
         ("TARGETED_DEVICE_FAMILY", "\"1,2\"".to_string()),
+        // Xcode only links a target that compiles something, and otherwise
+        // embeds an .appex with no executable: this has it generate a source.
+        ("VERSIONING_SYSTEM", quote("apple-generic")),
     ];
     if let Some(team) = &app.team {
         settings.push(("DEVELOPMENT_TEAM", quote(team)));
@@ -369,8 +375,11 @@ fn with_library_copy(script: &str) -> String {
     quote(&format!("{script}{separator}{copy}"))
 }
 
-fn other_ldflags(app: &AppTarget) -> String {
-    let flags: String = ["$(inherited)", "-lapp"]
+/// `-u` pulls the principal class out of libapp.a, which nothing references:
+/// iOS looks it up by name.
+fn other_ldflags(app: &AppTarget, ext: &Extension) -> String {
+    let link_symbol = format!("_{}", ext.link_symbol);
+    let flags: String = ["$(inherited)", "-lapp", "-u", &link_symbol]
         .into_iter()
         .chain(app.system_libraries.iter().map(String::as_str))
         .map(|flag| format!("\"{flag}\", "))
@@ -421,7 +430,7 @@ fn arch_settings(settings: &Dictionary) -> Vec<(String, Value)> {
 mod tests {
     use plist::Value;
 
-    use super::system_libraries;
+    use super::{added_instruction, system_libraries};
 
     #[test]
     fn keeps_only_system_libraries() {
@@ -442,5 +451,13 @@ mod tests {
             ["-lresolv", "-framework", "Intents"]
         );
         assert_eq!(system_libraries(&"-lc++ -lz".into()), ["-lc++", "-lz"]);
+    }
+
+    #[test]
+    fn fails_only_the_archive_that_would_miss_the_extension() {
+        let instruction = |action: Option<&str>| added_instruction("Ext", action.map(Into::into));
+        assert!(instruction(Some("install")).starts_with("cargo::error="));
+        assert!(instruction(Some("build")).starts_with("cargo:warning="));
+        assert!(instruction(None).starts_with("cargo:warning="));
     }
 }

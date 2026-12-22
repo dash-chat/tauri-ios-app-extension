@@ -45,13 +45,15 @@ fn adds_the_extension_once() {
             .as_dictionary()
             .unwrap()
             .len()
-            + 15
+            + 12
     );
     for expected in [
         "productType = \"com.apple.product-type.app-extension\";",
         "NotificationService.appex in Embed Foundation Extensions",
         "PRODUCT_BUNDLE_IDENTIFIER = org.dashchat.networkwake.example.NotificationService;",
         "\"$(DERIVED_FILE_DIR)/rust/arm64\"",
+        "\"-u\", \"_test_notification_service\"",
+        "VERSIONING_SYSTEM = \"apple-generic\";",
         "cp \\\"$PROJECT_DIR/Externals/$arch/$CONFIGURATION/libapp.a\\\"",
     ] {
         assert!(added.contains(expected), "{expected} missing");
@@ -68,15 +70,22 @@ fn adds_the_extension_once() {
             "{key}"
         );
     }
-    let stub = fs::read_to_string(extension_dir.join("TestNotificationService.c")).unwrap();
-    assert!(stub.contains("extern void test_notification_service(void);"));
+    let mut files: Vec<_> = fs::read_dir(&extension_dir)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["Info.plist", "NotificationService.entitlements"]);
 
     let extension = entitlements(&extension_dir.join("NotificationService.entitlements"));
     assert_eq!(
         extension.get("com.apple.developer.usernotifications.filtering"),
         Some(&true.into())
     );
-    assert_eq!(strings(&extension, tauri_ios_app_extension::APP_GROUPS), [group]);
+    assert_eq!(
+        strings(&extension, tauri_ios_app_extension::APP_GROUPS),
+        [group]
+    );
     assert_eq!(
         fs::read_to_string(&app_entitlements_path).unwrap(),
         app_entitlements
@@ -135,9 +144,11 @@ fn adds_entitlements_keeping_the_rest() {
         )
         .unwrap();
     }
-    tauri_ios_app_extension::add_entitlement(&mut entitlements, Entitlement::Enabled("b"))
-        .unwrap();
-    assert_eq!(strings(&entitlements, tauri_ios_app_extension::APP_GROUPS), ["group.a"]);
+    tauri_ios_app_extension::add_entitlement(&mut entitlements, Entitlement::Enabled("b")).unwrap();
+    assert_eq!(
+        strings(&entitlements, tauri_ios_app_extension::APP_GROUPS),
+        ["group.a"]
+    );
     assert_eq!(entitlements.get("b"), Some(&true.into()));
     assert_eq!(entitlements.len(), 3);
 }

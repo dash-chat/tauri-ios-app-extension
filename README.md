@@ -30,10 +30,12 @@ fn main() {
 }
 ```
 
-In the plugin's Swift package, the principal class needs `@objc(Name)`, and a `@_cdecl` function named `link_symbol` next to it, which the target references so the linker keeps the class.
+In the plugin's Swift package, the principal class needs `@objc(Name)`, and a `@_cdecl` function named `link_symbol` next to it, which the target links by name so the linker keeps the class. The app gets no source files, only the extension's Info.plist and entitlements.
 
 What the app itself needs, like the App Group `ensure` returns, goes in with Tauri's `tauri_plugin::mobile::update_entitlements`.
 
 The project is read with the `plist` crate; since it cannot write Xcode's format, the target is inserted into the project's text.
 
-The target builds the app's Rust code and links its own copy of `libapp.a`, with the system libraries the app links. It is added while xcodebuild already builds the app, so the extension is built from the next build on. The target's name is also the last part of its bundle id.
+The target builds the app's Rust code and links its own copy of `libapp.a`, with the system libraries the app links. The target's name is also the last part of its bundle id.
+
+An app needs no setup, and can leave `gen/apple` out of git: the first `tauri ios build` or `tauri ios dev` adds the extension while it builds the app, and includes it in the archive it makes next. Only a first build that skips straight to the archive (`--archive-only`, `--no-sign`) misses it, so that one fails and asks to run it again. When building from Xcode, build twice the first time.

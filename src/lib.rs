@@ -5,11 +5,14 @@
 //! The plugin's build script calls [`ensure`], which adds an app-extension
 //! target to the app's Xcode project unless the app already has an extension
 //! of that kind. What the app itself needs for the extension, the plugin adds
-//! with `tauri_plugin::mobile::update_entitlements`. The target builds the app's Rust code like the app does and
-//! links the same `libapp.a`, which holds the plugin's Swift package; its only
-//! source is a C stub that keeps the extension's principal class from being
-//! stripped. The build script runs while xcodebuild already builds the app, so
-//! the extension is built from the next build on.
+//! with `tauri_plugin::mobile::update_entitlements`. The target builds the
+//! app's Rust code like the app does and links the same `libapp.a`, which
+//! holds the plugin's Swift package; it has no sources of its own.
+//!
+//! The build script runs while xcodebuild already builds the app, too late for
+//! that build. `tauri ios build` and `tauri ios dev` then archive the app with
+//! another xcodebuild, which includes the extension; when there is only the
+//! archive, [`ensure`] fails it.
 
 mod files;
 mod pbxproj;
@@ -32,7 +35,7 @@ pub struct Extension<'a> {
     /// module prefix.
     pub principal_class: &'a str,
     /// A `@_cdecl` function the plugin exports next to the principal class.
-    /// The target references it, so the linker keeps the class.
+    /// The target links it by name, so the linker keeps the class.
     pub link_symbol: &'a str,
     /// Puts the extension in the App Group `group.<app bundle id>`, which
     /// [`ensure`] returns for the plugin to put the app in too, so they can
@@ -53,8 +56,9 @@ pub enum Entitlement<'a> {
 /// From a plugin's build script: adds `extension` to the app being built for
 /// iOS, if it has no extension of that point, and keeps the versions in its
 /// Info.plist in step with the app's, which iOS requires. Returns the App
-/// Group, when the extension is in one. Does nothing for other targets;
-/// problems are build warnings, never errors.
+/// Group, when the extension is in one. Does nothing for other targets.
+/// Problems are build warnings, except adding the extension during an archive,
+/// which would leave it out: that fails the build, and the next one has it.
 pub fn ensure(extension: &Extension) -> Option<String> {
     if !env::var("TARGET").is_ok_and(|target| target.contains("apple-ios")) {
         return None;

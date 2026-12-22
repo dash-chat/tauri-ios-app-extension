@@ -11,29 +11,14 @@ pub(crate) fn write_extension_files(
 ) -> Result<(), String> {
     let dir = project_dir.join(ext.target);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let (target, extension_point, principal_class, link_symbol) = (
-        ext.target,
-        ext.extension_point,
-        ext.principal_class,
-        ext.link_symbol,
-    );
-    let files = [
-        (
-            "Info.plist".to_string(),
-            plist_xml(&format!(
+    let (target, extension_point, principal_class) =
+        (ext.target, ext.extension_point, ext.principal_class);
+    let info_plist = dir.join("Info.plist");
+    if !info_plist.exists() {
+        let contents = plist_xml(&format!(
                 "\t<key>CFBundleDisplayName</key>\n\t<string>{target}</string>\n\t<key>CFBundleExecutable</key>\n\t<string>$(EXECUTABLE_NAME)</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>\n\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\t<key>CFBundleName</key>\n\t<string>$(PRODUCT_NAME)</string>\n\t<key>CFBundlePackageType</key>\n\t<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>\n\t<key>NSExtension</key>\n\t<dict>\n\t\t<key>NSExtensionPointIdentifier</key>\n\t\t<string>{extension_point}</string>\n\t\t<key>NSExtensionPrincipalClass</key>\n\t\t<string>{principal_class}</string>\n\t</dict>\n"
-            )),
-        ),
-        (
-            format!("{principal_class}.c"),
-            format!("// Links {principal_class}, the principal class in Info.plist, out of\n// libapp.a: iOS only looks it up by name.\nextern void {link_symbol}(void);\nvoid (*{link_symbol}_link)(void) = {link_symbol};\n"),
-        ),
-    ];
-    for (name, contents) in files {
-        let path = dir.join(name);
-        if !path.exists() {
-            fs::write(&path, contents).map_err(|e| e.to_string())?;
-        }
+            ));
+        fs::write(&info_plist, contents).map_err(|e| e.to_string())?;
     }
     let app_group = crate::app_group(app_bundle_id);
     let mut entitlements = ext.entitlements.to_vec();
