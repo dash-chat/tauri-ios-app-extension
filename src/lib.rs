@@ -18,7 +18,12 @@ mod files;
 mod pbxproj;
 mod project;
 
-use std::{env, path::Path};
+use std::{
+    env,
+    fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+};
 
 /// An app extension a plugin ships.
 #[derive(Debug, Clone, Copy)]
@@ -55,9 +60,9 @@ pub enum Entitlement<'a> {
 
 /// From a plugin's build script: adds `extension` to the app being built for
 /// iOS, if it has no extension of that point, and keeps its Info.plist in step
-/// with the app's versions, which iOS requires, and with `principal_class`. Returns the App
-/// Group, when the extension is in one. Does nothing for other targets.
-/// Problems are build warnings, except adding the extension during an archive,
+/// with the app's versions, which iOS requires, and with `principal_class`.
+/// Returns the App Group, when the extension is in one. Does nothing for other
+/// targets. Problems are build warnings, except adding the extension during an archive,
 /// which would leave it out: that fails the build, and the next one has it.
 pub fn ensure(extension: &Extension) -> Option<String> {
     if !env::var("TARGET").is_ok_and(|target| target.contains("apple-ios")) {
@@ -74,7 +79,7 @@ pub fn ensure(extension: &Extension) -> Option<String> {
         "cargo:rerun-if-changed={}",
         project::pbxproj_path(project_dir, &app_name).display()
     );
-    match project::ensure(project_dir, &app_name, extension) {
+    match exclusively(|| project::ensure(project_dir, &app_name, extension)) {
         Ok(bundle_id) => extension.app_group.then(|| app_group(&bundle_id)),
         Err(err) => {
             println!(
@@ -84,6 +89,22 @@ pub fn ensure(extension: &Extension) -> Option<String> {
             None
         }
     }
+}
+
+/// Runs `edit` while no other build script edits the app's Xcode project.
+/// Cargo runs them at once, and each would write back what it read, without the
+/// other's changes. [`ensure`] does this itself; wrap
+/// `tauri_plugin::mobile::update_entitlements` in it.
+pub fn exclusively<T>(edit: impl FnOnce() -> T) -> T {
+    let mut hasher = DefaultHasher::new();
+    env::var_os("TAURI_IOS_PROJECT_PATH").hash(&mut hasher);
+    let path = env::temp_dir().join(format!(
+        "tauri-ios-app-extension-{:x}.lock",
+        hasher.finish()
+    ));
+    // Unlocked when dropped. Without a lock, better to edit than not to.
+    let _lock = File::create(path).and_then(|file| file.lock().map(|()| file));
+    edit()
 }
 
 /// Adds `entitlement` to `entitlements`, keeping the rest: for what the app

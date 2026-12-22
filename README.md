@@ -18,11 +18,13 @@ fn main() {
     });
     #[cfg(target_os = "macos")]
     if let Some(app_group) = app_group {
-        tauri_plugin::mobile::update_entitlements(|entitlements| {
-            let _ = tauri_ios_app_extension::add_entitlement(
-                entitlements,
-                Entitlement::Includes(APP_GROUPS, &app_group),
-            );
+        tauri_ios_app_extension::exclusively(|| {
+            tauri_plugin::mobile::update_entitlements(|entitlements| {
+                let _ = tauri_ios_app_extension::add_entitlement(
+                    entitlements,
+                    Entitlement::Includes(APP_GROUPS, &app_group),
+                );
+            })
         })
         .expect("failed to update the app's entitlements");
     }

@@ -2,6 +2,7 @@
 name = "tauri-ios-app-extension"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Lets a Tauri plugin ship an iOS app extension, by adding its target to the app's Xcode project from the plugin's build script"
 license = "MIT OR Apache-2.0"
 
