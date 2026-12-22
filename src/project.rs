@@ -142,6 +142,26 @@ fn links_ours(project: &Project, ext: &Extension) -> bool {
         .any(|settings| strings(settings, "OTHER_LDFLAGS").any(|flag| flag == link_symbol))
 }
 
+/// The extensions that build the app's Rust code themselves. Two at once
+/// corrupt each other's library: both have Tauri write it to one place, and
+/// copy it from there.
+fn extensions_building_rust(project: &Project) -> Vec<(&str, &str)> {
+    project
+        .of_isa("PBXNativeTarget")
+        .filter(|(_, target)| {
+            string(target, "productType") == Some("com.apple.product-type.app-extension")
+                && rust_build_script(project, target).is_some()
+        })
+        .filter_map(|(id, target)| Some((id.as_str(), string(target, "name")?)))
+        .collect()
+}
+
+fn rust_build_script<'a>(project: &'a Project, target: &'a Dictionary) -> Option<&'a str> {
+    strings(target, "buildPhases")
+        .filter_map(|phase| string(project.object(phase)?, "shellScript"))
+        .find(|script| script.contains("tauri ios xcode-script"))
+}
+
 /// The app target's phase that embeds extensions, when it has one.
 fn embed_phase<'a>(project: &'a Project, app_target: &str) -> Option<&'a str> {
     const PLUGINS_FOLDER: &str = "13";
@@ -176,9 +196,6 @@ impl AppTarget {
         })?;
         let configs = project.build_settings(target);
         let setting = |key| configs.iter().find_map(|settings| string(settings, key));
-        let rust_build_script = strings(target, "buildPhases")
-            .filter_map(|phase| string(project.object(phase)?, "shellScript"))
-            .find(|script| script.contains("tauri ios xcode-script"));
         Some(Self {
             id: id.clone(),
             bundle_id: setting("PRODUCT_BUNDLE_IDENTIFIER")?.to_string(),
@@ -188,7 +205,7 @@ impl AppTarget {
                 .first()
                 .map(|c| arch_settings(c))
                 .unwrap_or_default(),
-            rust_build_script: rust_build_script.map(str::to_string),
+            rust_build_script: rust_build_script(project, target).map(str::to_string),
             system_libraries: configs
                 .iter()
                 .find_map(|settings| settings.get("OTHER_LDFLAGS"))
@@ -202,7 +219,7 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
     let name = ext.target;
     let id = |part: &str| object_id(&app.bundle_id, &format!("{name}-{part}"));
     let (target, product, embed_file) = (id("target"), id("product"), id("embed-file"));
-    let (proxy, dependency, config_list) = (id("proxy"), id("dependency"), id("config-list"));
+    let config_list = id("config-list");
     let (rust_phase, sources_phase, frameworks_phase) = (
         id("rust-phase"),
         id("sources-phase"),
@@ -263,20 +280,28 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
             "\t\t{frameworks_phase} /* Frameworks */ = {{\n\t\t\tisa = PBXFrameworksBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tfiles = (\n\t\t\t);\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};\n"
         ),
     );
-    insert_object(
+    let app_dependency = add_dependency(
         &mut pbxproj,
-        "PBXContainerItemProxy",
-        &format!(
-            "\t\t{proxy} /* PBXContainerItemProxy */ = {{\n\t\t\tisa = PBXContainerItemProxy;\n\t\t\tcontainerPortal = {root_object} /* Project object */;\n\t\t\tproxyType = 1;\n\t\t\tremoteGlobalIDString = {target};\n\t\t\tremoteInfo = {name};\n\t\t}};\n"
-        ),
+        root_object,
+        &app.bundle_id,
+        name,
+        &target,
+        name,
     );
-    insert_object(
-        &mut pbxproj,
-        "PBXTargetDependency",
-        &format!(
-            "\t\t{dependency} /* PBXTargetDependency */ = {{\n\t\t\tisa = PBXTargetDependency;\n\t\t\ttarget = {target} /* {name} */;\n\t\t\ttargetProxy = {proxy} /* PBXContainerItemProxy */;\n\t\t}};\n"
-        ),
-    );
+    let rust_dependencies: String = extensions_building_rust(project)
+        .into_iter()
+        .map(|(other, other_name)| {
+            let dependency = add_dependency(
+                &mut pbxproj,
+                root_object,
+                &app.bundle_id,
+                name,
+                other,
+                other_name,
+            );
+            format!("\t\t\t\t{dependency},\n")
+        })
+        .collect();
     // The extension links libapp.a and builds before the app embeds it, so it
     // builds the Rust code itself. No output paths: the app's phase owns them.
     // It links a copy of its own: Xcode sees the extension's link read the app
@@ -299,7 +324,7 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
         &mut pbxproj,
         "PBXNativeTarget",
         &format!(
-            "\t\t{target} /* {name} */ = {{\n\t\t\tisa = PBXNativeTarget;\n\t\t\tbuildConfigurationList = {config_list} /* Build configuration list for PBXNativeTarget \"{name}\" */;\n\t\t\tbuildPhases = (\n{phases}\t\t\t);\n\t\t\tbuildRules = (\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t);\n\t\t\tname = {name};\n\t\t\tproductName = {name};\n\t\t\tproductReference = {product} /* {name}.appex */;\n\t\t\tproductType = \"com.apple.product-type.app-extension\";\n\t\t}};\n"
+            "\t\t{target} /* {name} */ = {{\n\t\t\tisa = PBXNativeTarget;\n\t\t\tbuildConfigurationList = {config_list} /* Build configuration list for PBXNativeTarget \"{name}\" */;\n\t\t\tbuildPhases = (\n{phases}\t\t\t);\n\t\t\tbuildRules = (\n\t\t\t);\n\t\t\tdependencies = (\n{rust_dependencies}\t\t\t);\n\t\t\tname = {name};\n\t\t\tproductName = {name};\n\t\t\tproductReference = {product} /* {name}.appex */;\n\t\t\tproductType = \"com.apple.product-type.app-extension\";\n\t\t}};\n"
         ),
     );
 
@@ -322,12 +347,7 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
             &format!("{embed_phase} /* Embed Foundation Extensions */"),
         );
     }
-    append_to_list(
-        &mut pbxproj,
-        &app.id,
-        "dependencies",
-        &format!("{dependency} /* PBXTargetDependency */"),
-    );
+    append_to_list(&mut pbxproj, &app.id, "dependencies", &app_dependency);
     append_to_list(
         &mut pbxproj,
         root_object,
@@ -346,6 +366,42 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
         );
     }
     pbxproj
+}
+
+/// Adds what makes a target depend on `target`, and returns the entry for its
+/// `dependencies`.
+fn add_dependency(
+    pbxproj: &mut String,
+    root_object: &str,
+    app_bundle_id: &str,
+    extension: &str,
+    target: &str,
+    target_name: &str,
+) -> String {
+    // The app's dependency on the extension keeps the ids it always had.
+    let suffix = if target_name == extension {
+        String::new()
+    } else {
+        format!("-{target_name}")
+    };
+    let id = |part: &str| object_id(app_bundle_id, &format!("{extension}-{part}{suffix}"));
+    let (proxy, dependency) = (id("proxy"), id("dependency"));
+    insert_object(
+        pbxproj,
+        "PBXContainerItemProxy",
+        &format!(
+            "\t\t{proxy} /* PBXContainerItemProxy */ = {{\n\t\t\tisa = PBXContainerItemProxy;\n\t\t\tcontainerPortal = {root_object} /* Project object */;\n\t\t\tproxyType = 1;\n\t\t\tremoteGlobalIDString = {target};\n\t\t\tremoteInfo = {};\n\t\t}};\n",
+            quote(target_name)
+        ),
+    );
+    insert_object(
+        pbxproj,
+        "PBXTargetDependency",
+        &format!(
+            "\t\t{dependency} /* PBXTargetDependency */ = {{\n\t\t\tisa = PBXTargetDependency;\n\t\t\ttarget = {target} /* {target_name} */;\n\t\t\ttargetProxy = {proxy} /* PBXContainerItemProxy */;\n\t\t}};\n"
+        ),
+    );
+    format!("{dependency} /* PBXTargetDependency */")
 }
 
 fn build_settings(app: &AppTarget, ext: &Extension) -> String {

@@ -141,6 +141,28 @@ fn adds_the_extension_once() {
         .find(|object| object["isa"].as_string() == Some("PBXCopyFilesBuildPhase"))
         .unwrap();
     assert_eq!(embedded["files"].as_array().unwrap().len(), 2);
+    // Both build the Rust library to one place, so never at once.
+    let target = |name: &str| {
+        objects["objects"]
+            .as_dictionary()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, object)| Some((id, object.as_dictionary()?)))
+            .find(|(_, object)| {
+                object["isa"].as_string() == Some("PBXNativeTarget")
+                    && object["name"].as_string() == Some(name)
+            })
+            .unwrap()
+    };
+    let (service, _) = target("NotificationService");
+    let depends_on: Vec<_> = strings(target("Tunnel").1, "dependencies")
+        .into_iter()
+        .map(|id| {
+            let dependency = objects["objects"].as_dictionary().unwrap()[id].as_dictionary();
+            dependency.unwrap()["target"].as_string().unwrap()
+        })
+        .collect();
+    assert_eq!(depends_on, [service]);
 }
 
 fn copy_fixture() -> std::path::PathBuf {
