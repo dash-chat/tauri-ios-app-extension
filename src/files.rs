@@ -4,6 +4,8 @@ use std::{fs, path::Path};
 
 use crate::{Entitlement, Extension, APP_GROUPS};
 
+const PRINCIPAL_CLASS: &str = "NSExtensionPrincipalClass";
+
 pub(crate) fn write_extension_files(
     project_dir: &Path,
     app_bundle_id: &str,
@@ -67,12 +69,15 @@ pub(crate) fn add_entitlement(
     Ok(())
 }
 
-/// iOS refuses an extension whose versions differ from its app's, and Tauri
-/// only writes them into the app's Info.plist.
-pub(crate) fn sync_versions(
+/// Keeps in step what can change after the extension was added. iOS refuses an
+/// extension whose versions differ from its app's, and Tauri only writes them
+/// into the app's Info.plist. `ours` is whether the extension is the plugin's:
+/// its principal class is then too, and iOS crashes one it cannot find.
+pub(crate) fn sync_info_plist(
     project_dir: &Path,
     app_name: &str,
     ext: &Extension,
+    ours: bool,
 ) -> Result<(), String> {
     let app_info_plist = project_dir
         .join(format!("{app_name}_iOS"))
@@ -96,6 +101,17 @@ pub(crate) fn sync_versions(
                 extension_dict.insert(key.to_string(), version.clone());
                 changed = true;
             }
+        }
+    }
+    if let Some(point) = extension_dict
+        .get_mut("NSExtension")
+        .and_then(plist::Value::as_dictionary_mut)
+        .filter(|_| ours)
+    {
+        let class = plist::Value::from(ext.principal_class);
+        if point.get(PRINCIPAL_CLASS) != Some(&class) {
+            point.insert(PRINCIPAL_CLASS.to_string(), class);
+            changed = true;
         }
     }
     if changed {

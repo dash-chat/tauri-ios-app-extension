@@ -54,8 +54,8 @@ pub enum Entitlement<'a> {
 }
 
 /// From a plugin's build script: adds `extension` to the app being built for
-/// iOS, if it has no extension of that point, and keeps the versions in its
-/// Info.plist in step with the app's, which iOS requires. Returns the App
+/// iOS, if it has no extension of that point, and keeps its Info.plist in step
+/// with the app's versions, which iOS requires, and with `principal_class`. Returns the App
 /// Group, when the extension is in one. Does nothing for other targets.
 /// Problems are build warnings, except adding the extension during an archive,
 /// which would leave it out: that fails the build, and the next one has it.

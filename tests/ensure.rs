@@ -93,6 +93,54 @@ fn adds_the_extension_once() {
 
     tauri_ios_app_extension::ensure(&SERVICE);
     assert_eq!(fs::read_to_string(&pbxproj_path).unwrap(), added);
+
+    let principal_class = |target: &str| {
+        let info = plist::Value::from_file(project.join(target).join("Info.plist")).unwrap();
+        let extension = info.as_dictionary().unwrap()["NSExtension"].clone();
+        extension.as_dictionary().unwrap()["NSExtensionPrincipalClass"]
+            .as_string()
+            .unwrap()
+            .to_string()
+    };
+    let renamed = Extension {
+        principal_class: "RenamedNotificationService",
+        ..SERVICE
+    };
+    tauri_ios_app_extension::ensure(&renamed);
+    assert_eq!(
+        principal_class("NotificationService"),
+        "RenamedNotificationService"
+    );
+    // An extension the app wrote itself, which links nothing of the plugin's.
+    tauri_ios_app_extension::ensure(&Extension {
+        principal_class: "NotTheirs",
+        link_symbol: "another_plugin",
+        ..SERVICE
+    });
+    assert_eq!(
+        principal_class("NotificationService"),
+        "RenamedNotificationService"
+    );
+
+    tauri_ios_app_extension::ensure(&Extension {
+        target: "Tunnel",
+        extension_point: "com.apple.networkextension.packet-tunnel",
+        principal_class: "TestTunnel",
+        link_symbol: "test_tunnel",
+        app_group: false,
+        entitlements: &[],
+    });
+    let both = fs::read_to_string(&pbxproj_path).unwrap();
+    assert_eq!(both.matches("isa = PBXCopyFilesBuildPhase;").count(), 1);
+    let objects: plist::Dictionary = plist::from_reader_ascii(both.as_bytes()).unwrap();
+    let embedded = objects["objects"]
+        .as_dictionary()
+        .unwrap()
+        .values()
+        .filter_map(|object| object.as_dictionary())
+        .find(|object| object["isa"].as_string() == Some("PBXCopyFilesBuildPhase"))
+        .unwrap();
+    assert_eq!(embedded["files"].as_array().unwrap().len(), 2);
 }
 
 fn copy_fixture() -> std::path::PathBuf {

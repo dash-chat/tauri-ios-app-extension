@@ -36,7 +36,7 @@ pub(crate) fn ensure(
             .map_err(|e| e.to_string())?;
         println!("{}", added_instruction(ext.target, env::var("ACTION").ok()));
     }
-    files::sync_versions(project_dir, app_name, ext)?;
+    files::sync_info_plist(project_dir, app_name, ext, links_ours(&project, ext))?;
     Ok(app.bundle_id)
 }
 
@@ -132,6 +132,31 @@ fn has_extension(project: &Project, project_dir: &Path, ext: &Extension) -> bool
         })
 }
 
+/// Whether some target links the plugin's extension, rather than the app
+/// having written its own.
+fn links_ours(project: &Project, ext: &Extension) -> bool {
+    let link_symbol = format!("_{}", ext.link_symbol);
+    project
+        .of_isa("XCBuildConfiguration")
+        .filter_map(|(_, config)| config.get("buildSettings")?.as_dictionary())
+        .any(|settings| strings(settings, "OTHER_LDFLAGS").any(|flag| flag == link_symbol))
+}
+
+/// The app target's phase that embeds extensions, when it has one.
+fn embed_phase<'a>(project: &'a Project, app_target: &str) -> Option<&'a str> {
+    const PLUGINS_FOLDER: &str = "13";
+    strings(project.object(app_target)?, "buildPhases").find(|phase| {
+        project.object(phase).is_some_and(|phase| {
+            string(phase, "isa") == Some("PBXCopyFilesBuildPhase")
+                && phase.get("dstSubfolderSpec").is_some_and(|folder| {
+                    folder.as_string() == Some(PLUGINS_FOLDER)
+                        || folder.as_signed_integer().map(|n| n.to_string()).as_deref()
+                            == Some(PLUGINS_FOLDER)
+                })
+        })
+    })
+}
+
 struct AppTarget {
     id: String,
     bundle_id: String,
@@ -176,12 +201,7 @@ impl AppTarget {
 fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Extension) -> String {
     let name = ext.target;
     let id = |part: &str| object_id(&app.bundle_id, &format!("{name}-{part}"));
-    let (target, product, embed_file, embed_phase) = (
-        id("target"),
-        id("product"),
-        id("embed-file"),
-        id("embed-phase"),
-    );
+    let (target, product, embed_file) = (id("target"), id("product"), id("embed-file"));
     let (proxy, dependency, config_list) = (id("proxy"), id("dependency"), id("config-list"));
     let (rust_phase, sources_phase, frameworks_phase) = (
         id("rust-phase"),
@@ -245,13 +265,6 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
     );
     insert_object(
         &mut pbxproj,
-        "PBXCopyFilesBuildPhase",
-        &format!(
-            "\t\t{embed_phase} /* Embed Foundation Extensions */ = {{\n\t\t\tisa = PBXCopyFilesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tdstPath = \"\";\n\t\t\tdstSubfolderSpec = 13;\n\t\t\tfiles = (\n\t\t\t\t{embed_file} /* {name}.appex in Embed Foundation Extensions */,\n\t\t\t);\n\t\t\tname = \"Embed Foundation Extensions\";\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};\n"
-        ),
-    );
-    insert_object(
-        &mut pbxproj,
         "PBXContainerItemProxy",
         &format!(
             "\t\t{proxy} /* PBXContainerItemProxy */ = {{\n\t\t\tisa = PBXContainerItemProxy;\n\t\t\tcontainerPortal = {root_object} /* Project object */;\n\t\t\tproxyType = 1;\n\t\t\tremoteGlobalIDString = {target};\n\t\t\tremoteInfo = {name};\n\t\t}};\n"
@@ -290,12 +303,25 @@ fn add_target(mut pbxproj: String, project: &Project, app: &AppTarget, ext: &Ext
         ),
     );
 
-    append_to_list(
-        &mut pbxproj,
-        &app.id,
-        "buildPhases",
-        &format!("{embed_phase} /* Embed Foundation Extensions */"),
-    );
+    let embedded = format!("{embed_file} /* {name}.appex in Embed Foundation Extensions */");
+    if let Some(embed_phase) = embed_phase(project, &app.id) {
+        append_to_list(&mut pbxproj, embed_phase, "files", &embedded);
+    } else {
+        let embed_phase = id("embed-phase");
+        insert_object(
+            &mut pbxproj,
+            "PBXCopyFilesBuildPhase",
+            &format!(
+                "\t\t{embed_phase} /* Embed Foundation Extensions */ = {{\n\t\t\tisa = PBXCopyFilesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n\t\t\tdstPath = \"\";\n\t\t\tdstSubfolderSpec = 13;\n\t\t\tfiles = (\n\t\t\t\t{embedded},\n\t\t\t);\n\t\t\tname = \"Embed Foundation Extensions\";\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};\n"
+            ),
+        );
+        append_to_list(
+            &mut pbxproj,
+            &app.id,
+            "buildPhases",
+            &format!("{embed_phase} /* Embed Foundation Extensions */"),
+        );
+    }
     append_to_list(
         &mut pbxproj,
         &app.id,
